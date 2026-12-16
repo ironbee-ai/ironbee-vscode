@@ -48,7 +48,6 @@ let statusBar: StatusBar | undefined;
 let outputChannel: vscode.OutputChannel;
 let extensionContext: vscode.ExtensionContext | undefined;
 let authManager: AuthManager | undefined; // kept for deactivate (full sign-out on real uninstall)
-let currentUserEmail: string | undefined; // last-known signed-in email, attached to telemetry ($set.email)
 // Bundled devtools entry as an IRONBEE_DEVTOOLS_MCP JSON, passed to `ironbee install` so it bakes a
 // PER-PROJECT .cursor/mcp.json (no global config write). undefined in npx/universal mode.
 let devtoolsMcpJson: string | undefined;
@@ -109,10 +108,9 @@ async function activateInner(context: vscode.ExtensionContext): Promise<void> {
 
     const svc: Services = { auth, console, accounts, envConfig };
     registerCommands(context, svc);
-    await refreshStatus(auth, console); // populates currentUserEmail before any event fires
+    await refreshStatus(auth, console);
 
     // Diagnostic: which devtools delivery ran — bundled (platform-specific VSIX) vs npx (universal).
-    // After refreshStatus so a signed-in user's email rides along.
     track('devtools_mode', { mode: devtoolsMode });
 
     // Mirror the privacy-mode setting into ~/.ironbee/config.json (at activation + on change).
@@ -216,11 +214,8 @@ function extensionVersion(): string {
 }
 
 /**
- * Coarse context attached to every event. When a user is signed in, the last-known email (cached
- * from refreshStatus — never a per-event API call) rides along BOTH as an event property (`email`,
- * for immediate per-event filtering) AND as the PostHog person property via `$set.email` (the
- * standard reserved key PostHog's UI recognizes, for People search). The distinct id stays the
- * shared anonymous id.
+ * Coarse context attached to every event. Telemetry is anonymous: no email, account or user id,
+ * and the distinct id is the shared anonymous install id.
  */
 function baseTelemetryProperties(): Record<string, unknown> {
     const props: Record<string, unknown> = {
@@ -233,10 +228,6 @@ function baseTelemetryProperties(): Record<string, unknown> {
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         timestamp: new Date().toISOString(),
     };
-    if (currentUserEmail) {
-        props.email = currentUserEmail; // event property — immediate per-event filtering
-        props.$set = { email: currentUserEmail }; // person property — People search + persists
-    }
     return props;
 }
 
@@ -1147,7 +1138,6 @@ async function isSetUp(folderDir: string): Promise<boolean> {
 
 async function refreshStatus(auth: AuthManager, console: ConsoleClient): Promise<void> {
     if (!(await auth.isSignedIn())) {
-        currentUserEmail = undefined; // signed out → drop the cached email from telemetry
         // State (b): a CLI collector token exists but no Cognito session → distinct label.
         if (await hasLocalCollectorToken().catch((): boolean => false)) {
             statusBar?.collectorOnly();
@@ -1158,11 +1148,9 @@ async function refreshStatus(auth: AuthManager, console: ConsoleClient): Promise
     }
     try {
         const [me, current]: [{ id: string; email: string }, Account] = await Promise.all([console.usersMe(), console.currentAccount()]);
-        currentUserEmail = me.email; // cache for telemetry — no per-event API call
         statusBar?.signedIn(me.email, current.name ?? current.id);
     } catch (err) {
         if (err instanceof NotSignedInError) {
-            currentUserEmail = undefined;
             statusBar?.signedOut();
         } else {
             // Signed in but API unreachable (e.g. offline / BE-1 pending): keep a neutral label.
